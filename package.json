@@ -13,7 +13,7 @@
   "author": "GarboMuffin",
   "license": "MPL-2.0",
   "dependencies": {
-    "@sailfish/jszip": "workspace:*"
+    "@sailfish/jszip": "github:Sailfish-Studio/sailfish-jszip#main"
   },
   "devDependencies": {
     "copy-webpack-plugin": "^14.0.0",
