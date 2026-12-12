@@ -1,5 +1,5 @@
 /*!
-sb3fix - https://github.com/TurboWarp/sb3fix
+sb3fix - https://github.com/Sailfish-Studio/sailfish-sb3fix
 
 Copyright (C) 2023-2025 Thomas Weber
 
@@ -9,39 +9,47 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 */
 
 /**
- * @typedef {'scratch'|'turbowarp'} Platform
+ * Repair corrupted Scratch 3 projects.
+ *
+ * @module @sailfish/sb3fix
  */
 
-/**
- * @typedef Options
- * @property {Platform} [platform] Defaults to 'scratch'.
- * @property {(message: string) => void} [logCallback]
- */
+import type JSZipType from '@sailfish/jszip';
+
+/** Platform compatibility profiles understood by {@link fixJSON}. */
+export type Platform = 'scratch' | 'turbowarp';
+
+/** Runtime behaviour flags for a platform profile. */
+export interface PlatformInfo {
+  /** If true, variables don't need to be a single string/number/boolean. */
+  allowsNonScalarVariables?: boolean;
+  /** If true, the platform's editor natively understands spork-isms in project.json. */
+  nativelyUnderstandsSpork?: boolean;
+}
+
+/** Options accepted by {@link fixJSON} and {@link fixZip}. */
+export interface Options {
+  /** Defaults to 'scratch'. */
+  platform?: Platform;
+  logCallback?: (message: string) => void;
+}
+
+/** Parsed JSON object with unknown shape, narrowed as sb3fix walks through it. */
+type JsonObject = Record<string, unknown>;
+
+const isObject = (obj: unknown): obj is JsonObject => !!obj && typeof obj === 'object';
+
+const isArray = (value: unknown): value is unknown[] => Array.isArray(value);
 
 /**
- * @param {unknown} obj
- * @returns {obj is object}
+ * `Object.hasOwn()` but it works in more browsers.
+ * @returns true if `Object.hasOwn(obj, property)`.
  */
-const isObject = (obj) => !!obj && typeof obj === 'object';
+const hasOwn = (obj: object, property: string): boolean =>
+  Object.prototype.hasOwnProperty.call(obj, property);
 
-/**
- * Object.hasOwn() but it works in more browsers.
- * @param {unknown} obj 
- * @param {string} property 
- * @returns {boolean} true if Object.hasOwn(obj, property)
- */
-const hasOwn = (obj, property) => Object.prototype.hasOwnProperty.call(obj, property);
-
-/**
- * @typedef PlatformInfo
- * @property {boolean} [allowsNonScalarVariables] If true, variables don't need to be a single string/number/boolean.
- * @property {boolean} [nativelyUnderstandsSpork] If true, the platform's editor can natively understand spork-isms in project.json and thus compatibility fixes can be skipped.
- */
-
-/**
- * @type {Record<Platform, PlatformInfo>}
- */
-const platforms = {
+/** Runtime behaviour of each supported platform. */
+export const platforms: Record<Platform, PlatformInfo> = {
   scratch: {
     // Although the Scratch website uses spork, the desktop app still doesn't so for now, we'll keep applying the spork fixes there too.
     nativelyUnderstandsSpork: false,
@@ -53,21 +61,21 @@ const platforms = {
   }
 };
 
-/**
- * @param {Options} options
- * @returns {PlatformInfo}
- */
-const getPlatform = (options) => {
-  if (options && hasOwn(options, 'platform')) {
-    if (hasOwn(platforms, options.platform)) {
-      return platforms[options.platform];
+const getPlatform = (options: Options): PlatformInfo => {
+  if (hasOwn(options, 'platform')) {
+    switch (options.platform) {
+      case 'scratch':
+        return platforms.scratch;
+      case 'turbowarp':
+        return platforms.turbowarp;
+      default:
+        throw new Error(`Unknown platform: ${String(options.platform)}`);
     }
-    throw new Error(`Unknown platform: ${options.platform}`);
   }
   return platforms.scratch;
 };
 
-const BUILTIN_EXTENSIONS = [
+const BUILTIN_EXTENSIONS: string[] = [
   'control',
   'data',
   'event',
@@ -89,66 +97,59 @@ const BUILTIN_EXTENSIONS = [
   'makeymakey',
   'boost',
   'gdxfor'
-  // intentionally not listing TurboWarp's 'tw' extension here.
+  // intentionally not listing Sailfish's 'tw' extension here.
 ];
 
 /**
- * @param {object} project Parsed project.json.
- * @returns {Set<string>} Set of valid extensions, including the primitive ones, that the project loads.
+ * @param project Parsed project.json.
+ * @returns Set of valid extensions, including the primitive ones, that the project loads.
  */
-const getKnownExtensions = (project) => {
+const getKnownExtensions = (project: JsonObject): Set<string> => {
   const extensions = project.extensions;
-  if (!Array.isArray(extensions)) {
+  if (!isArray(extensions)) {
     throw new Error('extensions is not an array');
   }
+  const knownExtensions = new Set<string>(BUILTIN_EXTENSIONS);
   for (let i = 0; i < extensions.length; i++) {
-    if (typeof extensions[i] !== 'string') {
+    const extension = extensions[i];
+    if (typeof extension !== 'string') {
       throw new Error(`extension ${i} is not a string`);
     }
+    knownExtensions.add(extension);
   }
-  return new Set([
-    ...BUILTIN_EXTENSIONS,
-    ...extensions
-  ]);
+  return knownExtensions;
 };
 
 /**
- * @param {string|object} data project.json as a string or as a parsed object already. If object provided, it will be modified in-place.
- * @param {Options} [options]
- * @returns {object} Fixed project.json object. If the `data` argument was an object, this will point to the same object.
+ * Fix a project.json or sprite.json. The input object (if any) is modified in place.
+ *
+ * @param data project.json as a string or as a parsed object already.
+ * @param options Optional behaviour controls.
+ * @returns Fixed project.json object. If the `data` argument was an object, this will point to the same object.
  */
-const fixJSON = (data, options = {}) => {
+export const fixJSON = (data: string | object, options: Options = {}): object => {
   const platform = getPlatform(options);
 
-  /**
-   * @param {string} message
-   */
-  const log = (message) => {
-    if (options.logCallback) {
-      options.logCallback(message);
-    }
+  const log = (message: string): void => {
+    options.logCallback?.(message);
   };
 
-  /**
-   * @param {string} id
-   * @param {unknown} variable
-   */
-  const fixVariableInPlace = (id, variable) => {
-    if (!Array.isArray(variable)) {
+  const fixVariableInPlace = (id: string, variable: unknown): void => {
+    if (!isArray(variable)) {
       throw new Error(`variable object ${id} is not an array`);
     }
 
     const name = variable[0];
     if (typeof name !== 'string') {
       log(`variable or list ${id} name was not a string`);
-      variable[0] = String(variable[0]);
+      variable[0] = String(name);
     }
 
     if (!platform.allowsNonScalarVariables) {
       const value = variable[1];
       if (typeof value !== 'number' && typeof value !== 'string' && typeof value !== 'boolean') {
         log(`variable ${id} value was not a Scratch-compatible value`);
-        variable[1] = String(variable[1]);
+        variable[1] = String(value);
       }
     }
 
@@ -161,27 +162,26 @@ const fixJSON = (data, options = {}) => {
     }
   };
 
-  /**
-   * @param {string} id
-   * @param {unknown} list
-   */
-  const fixListInPlace = (id, list) => {
-    if (!Array.isArray(list)) {
+  const fixListInPlace = (id: string, list: unknown): void => {
+    if (!isArray(list)) {
       throw new Error(`list object ${id} is not an array`);
     }
 
     const name = list[0];
     if (typeof name !== 'string') {
       log(`list ${id} name was not a string`);
-      list[0] = String(list[0]);
+      list[0] = String(name);
     }
 
-    if (!Array.isArray(list[1])) {
+    let listValue: unknown[] = [];
+    const rawListValue = list[1];
+    if (isArray(rawListValue)) {
+      listValue = rawListValue;
+    } else {
       log(`list ${id} value was not an array`);
-      list[1] = [];
+      list[1] = listValue;
     }
 
-    const listValue = list[1];
     for (let i = 0; i < listValue.length; i++) {
       const value = listValue[i];
       if (typeof value !== 'number' && typeof value !== 'string' && typeof value !== 'boolean') {
@@ -192,14 +192,9 @@ const fixJSON = (data, options = {}) => {
   };
 
   /**
-   * @param {unknown[]} native
-   * @returns {boolean} true to keep, false to delete
+   * @returns true to keep, false to delete
    */
-  const fixCompressedNativeInPlace = (native) => {
-    if (!Array.isArray(native)) {
-      throw new Error('native is not an array');
-    }
-
+  const fixCompressedNativeInPlace = (native: unknown[]): boolean => {
     const type = native[0];
     if (typeof type !== 'number') {
       throw new Error('native type is not a number');
@@ -298,12 +293,10 @@ const fixJSON = (data, options = {}) => {
   };
 
   /**
-   * @param {string} id
-   * @param {unknown} block
-   * @returns {boolean} true to keep, false to delete
+   * @returns true to keep, false to delete
    */
-  const fixBlockInPlace = (id, block) => {
-    if (Array.isArray(block)) {
+  const fixBlockInPlace = (id: string, block: unknown): boolean => {
+    if (isArray(block)) {
       return fixCompressedNativeInPlace(block);
     } else if (isObject(block)) {
       const inputs = block.inputs;
@@ -311,16 +304,17 @@ const fixJSON = (data, options = {}) => {
         throw new Error('inputs is not an object');
       }
       for (const [inputName, input] of Object.entries(inputs)) {
-        if (!Array.isArray(input)) {
+        if (!isArray(input)) {
           throw new Error(`block ${id} input ${inputName} is not an array`);
         }
         const isSubstack = inputName.startsWith('SUBSTACK');
         for (let i = 1; i < input.length; i++) {
-          if (Array.isArray(input[i])) {
+          const item = input[i];
+          if (isArray(item)) {
             if (isSubstack) {
               log(`block ${id} input ${inputName} was not a substack`);
               input[i] = null;
-            } else if (!fixCompressedNativeInPlace(input[i])) {
+            } else if (!fixCompressedNativeInPlace(item)) {
               // Logging happens in fixCompressedNativeInPlace
               input[i] = null;
             }
@@ -333,7 +327,7 @@ const fixJSON = (data, options = {}) => {
         throw new Error('fields is not an object');
       }
       for (const [fieldName, field] of Object.entries(fields)) {
-        if (!Array.isArray(field)) {
+        if (!isArray(field)) {
           throw new Error(`block ${id} field ${fieldName} is not an array`);
         }
       }
@@ -346,15 +340,15 @@ const fixJSON = (data, options = {}) => {
 
   /**
    * Fix backwards-incompatible changes that Scratch made in the spork migration.
-   * @param {object} blocks
    */
-  const fixSporkBackwardsIncompatibilityInPlace = (blocks) => {
+  const fixSporkBackwardsIncompatibilityInPlace = (blocks: JsonObject): void => {
     for (const [blockId, block] of Object.entries(blocks)) {
       if (!isObject(block)) {
         continue;
       }
 
-      switch (block.opcode) {
+      const opcode = block.opcode;
+      switch (typeof opcode === 'string' ? opcode : undefined) {
         // Custom block definition prototype blocks used to be marked as shadow: true, but spork marks as shadow: false.
         // Our scratch-blocks relies on it being shadow: true to prevent moving, so we'll force it to be that way.
         case 'procedures_prototype':
@@ -367,9 +361,10 @@ const fixJSON = (data, options = {}) => {
         // For completeness with the above, set the argument reporter generators to be shadow: true as well.
         case 'argument_reporter_string_number':
         case 'argument_reporter_boolean': {
-          const parent = blocks[block.parent];
+          const parent =
+            typeof block.parent === 'string' ? blocks[block.parent] : undefined;
           if (isObject(parent) && parent.opcode === 'procedures_prototype' && block.shadow !== true) {
-            log(`(spork) forcing shadow on ${block.opcode} block ${blockId}`);
+            log(`(spork) forcing shadow on ${opcode} block ${blockId}`);
             block.shadow = true;
           }
           break;
@@ -381,8 +376,9 @@ const fixJSON = (data, options = {}) => {
         // that a "stop other scripts in sprite" block doesn't cause the workspace to fail to load.
         case 'control_stop': {
           if (!block.mutation) {
-            const field = block.fields && block.fields.STOP_OPTION;
-            const stopOption = Array.isArray(field) ? field[0] : null;
+            const fields = block.fields;
+            const field = isObject(fields) ? fields.STOP_OPTION : undefined;
+            const stopOption = isArray(field) ? field[0] : null;
             const hasNext = stopOption === 'other scripts in sprite' || stopOption === 'other scripts in stage';
             if (hasNext) {
               log(`(spork) generating mutation on control_stop block ${blockId}`);
@@ -399,35 +395,29 @@ const fixJSON = (data, options = {}) => {
     }
   };
 
-  /**
-   * @param {string} id
-   * @param {unknown} comment
-   */
-  const fixCommentInPlace = (id, comment) => {
+  const fixCommentInPlace = (id: string, comment: unknown): void => {
     if (!isObject(comment)) {
       throw new Error('comment is not an object');
     }
 
-    if (typeof comment.text !== 'string') {
+    const text = comment.text;
+    if (typeof text !== 'string') {
       throw new Error('comment text is not a string');
     }
 
     // Scratch requires comments to not exceed 8000 characters.
-    // We'll store the excess in .extraText so the text won't be truncated if opened in TurboWarp.
+    // We'll store the excess in .extraText so the text won't be truncated if opened in Sailfish Studio.
     const MAX_LENGTH = 8000;
-    if (comment.text.length > MAX_LENGTH) {
-      log(`comment ${id} had length ${comment.text.length}`);
-      comment.extraText = comment.text.substring(MAX_LENGTH);
-      comment.text = comment.text.substring(0, MAX_LENGTH);
+    if (text.length > MAX_LENGTH) {
+      log(`comment ${id} had length ${text.length}`);
+      comment.extraText = text.substring(MAX_LENGTH);
+      comment.text = text.substring(0, MAX_LENGTH);
     }
   };
 
-  /**
-   * @param {unknown} target
-   */
-  const fixTargetInPlace = (target) => {
+  const fixTargetInPlace = (target: JsonObject): void => {
     const costumes = target.costumes;
-    if (!Array.isArray(costumes)) {
+    if (!isArray(costumes)) {
       throw new Error('costumes is not an array');
     }
     for (let i = costumes.length - 1; i >= 0; i--) {
@@ -443,12 +433,12 @@ const fixJSON = (data, options = {}) => {
 
       // https://github.com/scratchfoundation/scratch-parser/blob/665f05d739a202d565a4af70a201909393d456b2/lib/sb3_definitions.json#L51
       const knownCostumeFormats = ['png', 'svg', 'jpeg', 'jpg', 'bmp', 'gif'];
-      if (!knownCostumeFormats.includes(costume.dataFormat)) {
+      if (typeof costume.dataFormat !== 'string' || !knownCostumeFormats.includes(costume.dataFormat)) {
         if (typeof costume.md5ext === 'string' && costume.md5ext.endsWith('.svg')) {
-          log(`costume ${i} is vector, had invalid dataFormat ${costume.dataFormat}`);
+          log(`costume ${i} is vector, had invalid dataFormat ${String(costume.dataFormat)}`);
           costume.dataFormat = 'svg';
         } else {
-          log(`costume ${i} is bitmap, had invalid dataFormat ${costume.dataFormat}`);
+          log(`costume ${i} is bitmap, had invalid dataFormat ${String(costume.dataFormat)}`);
           // dataFormat is only really used to detect vector or bitmap, so we don't
           // need to set this to the real format
           costume.dataFormat = 'png';
@@ -475,7 +465,7 @@ const fixJSON = (data, options = {}) => {
     }
 
     const sounds = target.sounds;
-    if (!Array.isArray(sounds)) {
+    if (!isArray(sounds)) {
       throw new Error('sounds is not an array');
     }
     for (let i = sounds.length - 1; i >= 0; i--) {
@@ -486,8 +476,8 @@ const fixJSON = (data, options = {}) => {
 
       // https://github.com/scratchfoundation/scratch-parser/blob/665f05d739a202d565a4af70a201909393d456b2/lib/sb3_definitions.json#L81
       const knownSoundFormats = ['wav', 'wave', 'mp3'];
-      if (!knownSoundFormats.includes(sound.dataFormat)) {
-        log(`sound ${i} had invalid dataFormat ${sound.dataFormat}`);
+      if (typeof sound.dataFormat !== 'string' || !knownSoundFormats.includes(sound.dataFormat)) {
+        log(`sound ${i} had invalid dataFormat ${String(sound.dataFormat)}`);
         sound.dataFormat = 'mp3';
       }
 
@@ -520,6 +510,9 @@ const fixJSON = (data, options = {}) => {
     // Comments are not required
     const comments = target.comments;
     if (comments) {
+      if (!isObject(comments)) {
+        throw new Error('comments is not an object');
+      }
       for (const [commentId, comment] of Object.entries(comments)) {
         fixCommentInPlace(commentId, comment);
       }
@@ -547,7 +540,7 @@ const fixJSON = (data, options = {}) => {
         target.layerOrder = 0;
       }
     } else {
-      if (target.layerOrder < 1) {
+      if (Number(target.layerOrder) < 1) {
         log('sprite had invalid layerOrder');
         target.layerOrder = 1;
       }
@@ -558,33 +551,33 @@ const fixJSON = (data, options = {}) => {
       'don\'t rotate',
       'left-right'
     ];
-    if (!target.isStage && !ROTATION_STYLES.includes(target.rotationStyle)) {
-      log(`sprite had invalid rotation style ${target.rotationStyle}`);
-      target.rotationStyle = 'all around';
+    if (!target.isStage) {
+      const rotationStyle = target.rotationStyle;
+      if (typeof rotationStyle !== 'string' || !ROTATION_STYLES.includes(rotationStyle)) {
+        log(`sprite had invalid rotation style ${String(rotationStyle)}`);
+        target.rotationStyle = 'all around';
+      }
     }
 
     if (!target.isStage) {
       const x = target.x;
       if (typeof x !== 'number') {
-        log(`target x was ${typeof x}: ${x}`);
-        target.x = +x || 0;
+        log(`target x was ${typeof x}: ${String(x)}`);
+        target.x = Number(x) || 0;
       }
-  
+
       const y = target.y;
       if (typeof y !== 'number') {
-        log(`target y was ${typeof y}: ${y}`);
-        target.y = +y || 0;
+        log(`target y was ${typeof y}: ${String(y)}`);
+        target.y = Number(y) || 0;
       }
     }
   };
 
-  /**
-   * @param {unknown} stage
-   */
-  const fixStageInPlace = (stage) => {
+  const fixStageInPlace = (stage: JsonObject): void => {
     // stage's name must match exactly
     if (stage.name !== 'Stage') {
-      log(`stage had wrong name: ${stage.name}`);
+      log(`stage had wrong name: ${String(stage.name)}`);
       stage.name = 'Stage';
     }
 
@@ -596,33 +589,31 @@ const fixJSON = (data, options = {}) => {
       'off',
       'on-flipped'
     ];
-    if (hasOwn(stage, 'videoState') && !VIDEO_STATES.includes(stage.videoState)) {
-      log(`stage had invalid videoState: ${stage.videoState}`);
+    const videoState = stage.videoState;
+    if (hasOwn(stage, 'videoState') && (typeof videoState !== 'string' || !VIDEO_STATES.includes(videoState))) {
+      log(`stage had invalid videoState: ${String(videoState)}`);
       stage.videoState = 'off';
     }
   };
 
-  /**
-   * @param {unknown} project
-   */
-  const fixProjectInPlace = (project) => {
-    if ('objName' in project) {
-      throw new Error('Scratch 2 (sb2) projects not supported');
-    }
-
+  const fixProjectInPlace = (project: unknown): JsonObject => {
     if (!isObject(project)) {
       throw new Error('Root JSON is not an object');
+    }
+
+    if ('objName' in project) {
+      throw new Error('Scratch 2 (sb2) projects not supported');
     }
 
     if ('name' in project) {
       // Not a project. Just a sprite.
       log('project is a sprite');
       fixTargetInPlace(project);
-      return;
+      return project;
     }
 
     const targets = project.targets;
-    if (!Array.isArray(targets)) {
+    if (!isArray(targets)) {
       throw new Error('targets is not an array');
     }
     if (targets.length < 1) {
@@ -637,7 +628,7 @@ const fixJSON = (data, options = {}) => {
       fixTargetInPlace(target);
     }
 
-    const allStages = targets.filter((target) => target.isStage);
+    const allStages = targets.filter((target) => isObject(target) && target.isStage);
     if (allStages.length === 0) {
       log('stage is missing; adding an empty one');
       targets.unshift({
@@ -663,12 +654,12 @@ const fixJSON = (data, options = {}) => {
         layerOrder: 0,
         tempo: 60,
         videoTransparency: 50,
-        videoState: "on",
+        videoState: 'on',
         textToSpeechLanguage: null
       });
     } else {
       // We will accept the first stage in targets as the real stage
-      const firstStageIndex = targets.findIndex((target) => target.isStage);
+      const firstStageIndex = targets.findIndex((target) => isObject(target) && target.isStage);
 
       // Stage must be the first target
       if (firstStageIndex !== 0) {
@@ -680,7 +671,8 @@ const fixJSON = (data, options = {}) => {
 
       // Remove all the other stages
       for (let i = targets.length - 1; i > 0; i--) {
-        if (targets[i].isStage) {
+        const target = targets[i];
+        if (isObject(target) && target.isStage) {
           log(`removing extra stage at index ${i}`);
           targets.splice(i, 1);
         }
@@ -689,68 +681,80 @@ const fixJSON = (data, options = {}) => {
 
     // Above checks ensure this invariant holds
     const stage = targets[0];
+    if (!isObject(stage)) {
+      throw new Error('stage is not an object');
+    }
     fixStageInPlace(stage);
 
     const knownExtensions = getKnownExtensions(project);
     const monitors = project.monitors;
-    if (!Array.isArray(monitors)) {
+    if (!isArray(monitors)) {
       throw new Error('monitors is not an array');
     }
-    project.monitors = project.monitors.filter((monitor, i) => {
-      const opcode = monitor.opcode;
+    project.monitors = monitors.filter((monitor, i) => {
+      const opcode = isObject(monitor) ? monitor.opcode : undefined;
       if (typeof opcode !== 'string') {
         throw new Error(`monitor ${i} opcode is not a string`);
       }
-      const extension = opcode.split('_')[0];
+      const extension = opcode.split('_')[0] ?? '';
       if (!knownExtensions.has(extension)) {
         log(`removed monitor ${i} from unknown extension ${extension}`);
         return false;
       }
       return true;
     });
+
+    return project;
   };
 
   if (typeof data === 'object' && data !== null) {
     // Already parsed.
-    fixProjectInPlace(data);
-    return data;
+    return fixProjectInPlace(data);
   } else if (typeof data === 'string') {
     // Need to parse.
-    const parsed = JSON.parse(data);
-    fixProjectInPlace(parsed);
-    return parsed;
+    const parsed: unknown = JSON.parse(data);
+    return fixProjectInPlace(parsed);
   } else {
     throw new Error('Unable to tell how to interpret input as JSON');
   }
 };
 
+/** Extra JSZip load options supported by @sailfish/jszip. */
+interface RecoverableLoadOptions extends JSZipType.JSZipLoadOptions {
+  recoverCorrupted?: boolean;
+  onCorruptCentralDirectory?: (error: unknown) => void;
+  onUnrecoverableFileEntry?: (error: unknown) => void;
+}
+
 /**
- * @param {ArrayBuffer|Uint8Array|Blob} data A compressed .sb3 file.
- * @param {Options} [options]
- * @returns {Promise<Uint8Array>} A promise that resolves to a fixed compressed .sb3 file.
+ * Fix a compressed .sb3, .sprite3 or .zip file.
+ *
+ * @param data A compressed .sb3 file.
+ * @param options Optional behaviour controls.
+ * @returns A promise that resolves to a fixed compressed .sb3 file.
  */
-const fixZip = async (data, options = {}) => {
-  /**
-   * @param {string} message
-   */
-  const log = (message) => {
-    if (options.logCallback) {
-      options.logCallback(message);
-    }
+export const fixZip = async (
+  data: ArrayBuffer | Uint8Array | Blob,
+  options: Options = {}
+): Promise<Uint8Array> => {
+  const log = (message: string): void => {
+    options.logCallback?.(message);
   };
 
   // JSZip is not a small library, so we'll load it somewhat lazily.
-  const JSZip = require('@sailfish/jszip');
+  const {default: JSZip} = await import('@sailfish/jszip');
 
-  let zip = await JSZip.loadAsync(data, {
+  const loadOptions: RecoverableLoadOptions = {
     recoverCorrupted: true,
-    onCorruptCentralDirectory: (error) => {
-      log(`zip had corrupt central directory: ${error}`);
+    onCorruptCentralDirectory: (error: unknown): void => {
+      log(`zip had corrupt central directory: ${String(error)}`);
     },
-    onUnrecoverableFileEntry: (error) => {
-      log(`zip had unrecoverable file entry: ${error}`);
+    onUnrecoverableFileEntry: (error: unknown): void => {
+      log(`zip had unrecoverable file entry: ${String(error)}`);
     }
-  });
+  };
+
+  const zip = await JSZip.loadAsync(data, loadOptions);
 
   // Remove any unreadable files from the zip. This can notably happen if the compressed data in the zip was
   // corrupted, which would make the uncompressed data size field not match. Scratch/JSZip will refuse to
@@ -766,7 +770,7 @@ const fixZip = async (data, options = {}) => {
         // If the file is corrupt, this will throw.
         await file.async('uint8array');
       } catch (error) {
-        log(`zip had unreadable file ${relativePath}: ${error}`);
+        log(`zip had unreadable file ${relativePath}: ${String(error)}`);
         zip.remove(relativePath);
       }
     } else {
@@ -797,10 +801,4 @@ const fixZip = async (data, options = {}) => {
     compression: 'DEFLATE'
   });
   return compressed;
-};
-
-module.exports = {
-  fixJSON,
-  fixZip,
-  platforms
 };
